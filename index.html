@@ -89,6 +89,7 @@ ul.pl button{width:auto;padding:8px 12px;font-size:14px}
 <div id="toast" class="toast" role="status" hidden></div>
 
 <script src="preguntas.js"></script>
+<script src="sonidos.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
 <script>
@@ -197,12 +198,34 @@ function sync(){
 function setView(v){
   const newQ = v.phase === "q" && (!V || V.phase !== "q" || V.round !== v.round);
   if (v.phase === "res" && V?.phase === "q" && v.me?.fate === "elige") navigator.vibrate?.([120, 60, 220]);
+  const old = V;
   V = v; endAt = Date.now() + v.left; screen = "game";
+  sounds(old, v, newQ);
   render();
   if (newQ) scrollTo(0, 0);
 }
+/* La música sale solo del celular que creó la sala, para que no suenen todos a destiempo.
+   Los demás escuchan sus propios efectos. */
+let lastTic = 0;
+function sounds(old, v, newQ){
+  if (newQ) { lastTic = 0; if (role !== "guest") Sonido.empezar(); return; }
+  if (v.phase !== "q" && old?.phase === "q") {
+    Sonido.parar();
+    if (v.phase === "res") Sonido.tocar(v.me?.fate === "ok" ? "bien" : v.me?.fate ? "mal" : "reveal");
+  }
+  if (v.phase === "end" && old && old.phase !== "end") Sonido.tocar("final");
+  if (v.phase === "res" && old?.phase === "res" && old.round === v.round) {
+    if (old.me?.fate === "elige" && v.me?.fate !== "elige") Sonido.tocar(v.me?.fate === "pen" ? "penitencia" : "shot");
+    else if (role === "host" && !v.me && v.players.some((p, i) => p.fate !== "elige" && old.players[i]?.fate === "elige")) Sonido.tocar(v.players.some((p, i) => p.fate === "pen" && old.players[i]?.fate === "elige") ? "penitencia" : "shot");
+  }
+}
+function ticks(){
+  if (role === "guest") return;
+  const s = Math.ceil((endAt - Date.now()) / 1000);
+  if (s <= 5 && s >= 1 && s !== lastTic) { lastTic = s; Sonido.apurar(); Sonido.tocar("tic", s); }
+}
 setInterval(() => {
-  if (V?.phase === "q" && screen === "game") paintTimer();
+  if (V?.phase === "q" && screen === "game") { paintTimer(); ticks(); }
   if (S?.phase === "q" && Date.now() >= S.ends) reveal();
 }, 200);
 
@@ -347,6 +370,7 @@ async function keepAwake(){ try { lock = await navigator.wakeLock?.request("scre
 
 /* ---------- acciones desde la pantalla ---------- */
 const act = {
+  sound(){ const on = Sonido.cambiar(); if (on && V?.phase === "q" && screen === "game" && role !== "guest") Sonido.empezar(); render(); },
   home(){ screen = "home"; render(); },
   host(){ hostRoom(); },
   resume(){ const h = mem.get("host"); if (h) hostRoom(h.S); },
@@ -375,7 +399,7 @@ const act = {
   next(){ nextRound(); },
   finish(){ if (!confirm("¿Terminar la partida y ver los resultados?")) return; S.phase = "end"; sync(); },
   lobby(){ S.phase = "lobby"; S.players.forEach(p => { p.fate = null; p.ans = null; }); sync(); },
-  close(){ if (S?.phase !== "lobby" || confirm("¿Cerrar la sala?")) { mem.del("host"); role = null; closeNet(); S = V = null; conns.clear(); screen = "home"; render(); } },
+  close(){ if (S?.phase !== "lobby" || confirm("¿Cerrar la sala?")) { mem.del("host"); role = null; Sonido.parar(); closeNet(); S = V = null; conns.clear(); screen = "home"; render(); } },
   leave(){ if (confirm("¿Salir de la sala?")) leave(); },
   async share(){ const url = roomURL(); try { if (navigator.share) await navigator.share({ title: "Sabes o Tomas", text: "Entra a la sala " + S.code, url }); else { await navigator.clipboard.writeText(url); toast("Enlace copiado."); } } catch (e) { if (e.name !== "AbortError") toast(url); } }
 };
@@ -407,6 +431,7 @@ function render(msg){
   const sob = document.getElementById("sober")?.checked;
   const before = app.dataset.k;
   app.innerHTML = screen === "game" ? game() : { home, join, wait: () => `<div class="stack" style="margin:auto 0"><h2>${esc(msg || "Conectando…")}</h2>${role === "guest" ? btn("leave", "Cancelar", "link") : ""}</div>` }[screen]();
+  if (screen !== "wait") app.insertAdjacentHTML("beforeend", btn("sound", Sonido.activo() ? "🔊 Sonido activado" : "🔇 Sonido apagado", "link", "", `style="align-self:center" aria-pressed="${Sonido.activo()}"`));
   const key = app.dataset.k = screen + (V?.phase || "") + (S?.players.length ?? "");
   if (key === before) { keep.forEach(([id, v, f]) => { const el = document.getElementById(id); if (el) { el.value = v; if (f) el.focus(); } }); const s = document.getElementById("sober"); if (s && sob !== undefined) s.checked = sob; }
   else if (role === "host" && V?.phase === "lobby") keep.forEach(([id, v, f]) => { const el = document.getElementById(id); if (el && v) { el.value = v; if (f) el.focus(); } });

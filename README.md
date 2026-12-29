@@ -4,7 +4,7 @@ Trivia para fiestas. Quien no sabe la respuesta elige: shot o penitencia. Solo p
 
 ## Publicarlo con GitHub Pages
 
-1. Sube `index.html` y `preguntas.js` a la raíz del repositorio.
+1. Sube `index.html`, `preguntas.js` y `sonidos.js` a la raíz del repositorio.
 2. En el repositorio, entra a **Settings → Pages**.
 3. En **Source** elige **Deploy from a branch**, luego la rama `main` y la carpeta `/ (root)`. Guarda.
 4. En uno o dos minutos la página queda en `https://otracosa3d.github.io/party/`.
@@ -19,6 +19,10 @@ Quien marca «Juego sin alcohol», o llega al máximo de shots, elige entre un v
 ## Cambiar preguntas y penitencias
 
 Todo está en `preguntas.js`. En cada pregunta, la respuesta correcta va primero; el juego mezcla las opciones.
+
+## Sonidos
+
+Cada pregunta usa uno de los temas de `sonidos.js` al azar. La música sale del celular que creó la sala; los demás escuchan solo sus efectos. Se apaga con el botón «Sonido» de abajo.
 
 ## Si alguien no logra conectarse
 
