@@ -89,7 +89,7 @@ ul.pl button{width:auto;padding:8px 12px;font-size:14px}
 <div id="toast" class="toast" role="status" hidden></div>
 
 <script src="preguntas.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
 <script>
 "use strict";
@@ -110,7 +110,6 @@ let toastT;
 function toast(m){ const t = $("#toast"); t.textContent = m; t.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => t.hidden = true, 3200); }
 
 const CATS = [...new Set(PREGUNTAS.map(q => q[0]))];
-const PREFIX = "sabes-o-tomas-";
 const LETRAS = "ABCDEFGHJKMNPQRSTUVWXYZ";
 
 /* ---------- estado ----------
@@ -118,7 +117,7 @@ const LETRAS = "ABCDEFGHJKMNPQRSTUVWXYZ";
    V  = lo que se dibuja en esta pantalla                                 */
 let S = null, V = null, role = null, myId = mem.get("id"), screen = "home";
 if (!myId) { myId = newId(); mem.set("id", myId); }
-let peer = null, conns = new Map(), link = null, joinCode = "", lastMsg = 0, joined = false, retryT = 0;
+let peer = null, conns = new Map(), joinCode = "", lastMsg = 0, joined = false;
 let endAt = 0, shownRound = -1;
 const params = new URLSearchParams(location.search);
 const salaURL = (params.get("sala") || "").toUpperCase().replace(/[^A-Z]/g, "").slice(0, 4);
@@ -190,7 +189,8 @@ function publicView(id){
 function sync(){
   if (S.mode === "online") {
     mem.set("host", { at: Date.now(), S });
-    conns.forEach((pid, c) => send(c, { t: "v", v: publicView(pid) }));
+    rev = Math.max(rev + 1, Date.now());
+    conns.forEach(pid => send(pid, { t: "v", r: rev, v: publicView(pid) }));
   }
   setView(publicView(S.mode === "local" ? S.players[S.turn]?.id : myId));
 }
@@ -206,116 +206,141 @@ setInterval(() => {
   if (S?.phase === "q" && Date.now() >= S.ends) reveal();
 }, 200);
 
+/* ---------- conexión ----------
+   Los mensajes pasan por servidores MQTT públicos (no hay conexión directa entre celulares,
+   que muchas redes bloquean). Se usan varios a la vez: basta con que funcione uno.
+   Solo viajan los nombres y las jugadas.                                               */
+const BROKERS = ["wss://broker.emqx.io:8084/mqtt", "wss://broker.hivemq.com:8884/mqtt", "wss://mqtt.eclipseprojects.io:443/mqtt"];
+const topic = (code, to) => `sabesotomas/v2/${code}/${to}`;
+let sala = "", rev = 0;
+
+function openNet(code, me, onMsg, onUp){
+  closeNet(); sala = code;
+  const seen = new Set(), clients = [];
+  const net = peer = { clients, up: () => clients.some(c => c.ready) };
+  BROKERS.forEach(url => {
+    const c = mqtt.connect(url, { clientId: "sot" + newId().slice(0, 18), keepalive: 20, reconnectPeriod: 2000, connectTimeout: 8000, clean: true, queueQoSZero: false });
+    clients.push(c);
+    c.on("connect", () => c.subscribe(topic(code, me), { qos: 1 }, err => { if (!err && net === peer) { c.ready = true; onUp(); } }));
+    c.on("close", () => { c.ready = false; });
+    c.on("error", () => {});
+    c.on("message", (_, raw) => {
+      if (net !== peer) return;
+      let m; try { m = JSON.parse(raw.toString()); } catch { return; }
+      if (!m || typeof m !== "object" || typeof m.k !== "string" || seen.has(m.k)) return; // repetido por otro servidor
+      seen.add(m.k); if (seen.size > 800) seen.delete(seen.values().next().value);
+      onMsg(m);
+    });
+  });
+}
+function closeNet(){ const p = peer; peer = null; p?.clients.forEach(c => { try { c.end(true); } catch {} }); }
+function post(to, m){
+  if (!peer) return;
+  const raw = JSON.stringify({ ...m, k: newId(), from: myId });
+  peer.clients.forEach(c => { if (c.connected) c.publish(topic(sala, to), raw, { qos: 1 }); });
+}
+const send = (to, m) => post(role === "host" ? "j/" + to : "anfitrion", m);
+function needPeer(){ if (window.mqtt) return true; toast("No cargó la conexión. Revisa tu internet y recarga."); return false; }
+
 /* ---------- conexión: anfitrión ---------- */
-const send = (c, m) => { try { if (c.open) c.send(m); } catch {} };
-function needPeer(){ if (window.Peer) return true; toast("No cargó la conexión. Revisa tu internet y recarga."); return false; }
 function hostRoom(saved){
   if (!needPeer()) return;
-  role = "host"; S = saved || newState("online");
+  role = "host"; S = saved || newState("online"); conns.clear();
   if (!S.code) S.code = Array.from({ length: 4 }, () => LETRAS[rnd(LETRAS.length)]).join("");
   if (saved) {
     S.players.forEach(p => { if (p.id !== myId) p.on = false; });
     if (S.phase === "q") S.ends = Date.now() + S.cfg.secs * 1000;
   }
   screen = "wait"; render("Abriendo la sala…");
-  openHostPeer(saved ? 12 : 3); keepAwake();
+  openNet(S.code, "anfitrion", m => hostMsg(String(m.from || "").slice(0, 40), m), () => { if (screen === "wait") sync(); });
+  const mine = peer;
+  setTimeout(() => { if (peer === mine && screen === "wait") { closeNet(); screen = "home"; S = null; role = null; render(); toast("No se pudo abrir la sala. Revisa tu internet."); } }, 15000);
+  keepAwake();
 }
-function openHostPeer(tries){
-  peer?.destroy(); conns.clear();
-  const me = peer = new Peer(PREFIX + S.code);
-  me.on("open", () => sync());
-  me.on("connection", c => {
-    c.on("data", m => hostMsg(c, m));
-    c.on("close", () => dropConn(c));
-  });
-  me.on("disconnected", () => setTimeout(() => { if (me === peer && !me.destroyed) try { me.reconnect(); } catch {} }, 1500));
-  me.on("error", e => {
-    if (me !== peer) return;
-    if (e.type === "unavailable-id" && tries > 0) {
-      if (tries <= 3) { S.code = ""; return hostRoom0(tries - 1); }
-      return setTimeout(() => me === peer && openHostPeer(tries - 1), 3000); // retomando: esperar que se libere el código
-    }
-    if (screen === "wait") { screen = "home"; S = null; role = null; render(); toast("No se pudo abrir la sala. Revisa tu internet."); }
-  });
-}
-function hostRoom0(t){ S.code = Array.from({ length: 4 }, () => LETRAS[rnd(LETRAS.length)]).join(""); openHostPeer(t); }
-function dropConn(c){
-  const pid = conns.get(c); conns.delete(c);
-  if (!pid || [...conns.values()].includes(pid)) return;
+function dropConn(pid){
+  if (!conns.delete(pid)) return;
   const p = S?.players.find(x => x.id === pid); if (!p) return;
   p.on = false;
   if (S.phase === "q" && active().length && active().every(x => x.ans !== null)) reveal(); else sync();
 }
-function hostMsg(c, m){
-  if (!m || typeof m !== "object" || !S) return;
+function hostMsg(id, m){
+  if (!id || !S || screen === "wait") return;
+  let p = S.players.find(x => x.id === id);
   if (m.t === "join") {
-    const id = String(m.id || "").slice(0, 40); let name = cleanName(m.name);
-    if (!id || !name) return;
-    let p = S.players.find(x => x.id === id);
+    let name = cleanName(m.name); if (!name) return;
     if (!p) {
-      if (S.players.length >= 30) return send(c, { t: "no", m: "La sala está llena." });
+      if (S.players.length >= 30) return send(id, { t: "no", m: "La sala está llena." });
       const base = name; let k = 2;
       while (S.players.some(x => x.name.toLowerCase() === name.toLowerCase())) name = base + " " + k++;
       p = newPlayer(id, name, m.sober); S.players.push(p);
     }
-    p.on = true; p.seen = Date.now(); conns.set(c, id);
+    p.on = true; p.seen = Date.now(); conns.set(id, id);
     return sync();
   }
-  const pid = conns.get(c); if (!pid) return;
-  const p = S.players.find(x => x.id === pid); if (!p) return;
+  if (!p) { if (m.t === "ping") send(id, { t: "who" }); return; }
   p.seen = Date.now();
-  if (!p.on) { p.on = true; sync(); }
-  if (m.t === "ping") send(c, { t: "pong" });
-  else if (m.t === "ans") answer(pid, m.i);
-  else if (m.t === "fate") choose(pid, m.c);
+  if (m.t === "bye") return dropConn(id);
+  if (!p.on || !conns.has(id)) { p.on = true; conns.set(id, id); sync(); }
+  if (m.t === "ping") send(id, m.r === rev ? { t: "pong" } : { t: "v", r: rev, v: publicView(id) });
+  else if (m.t === "ans") answer(id, m.i);
+  else if (m.t === "fate") choose(id, m.c);
 }
 setInterval(() => { // marcar a los que se fueron
-  if (role !== "host" || !S) return;
+  if (role !== "host" || !S || document.hidden) return;
   const now = Date.now();
-  [...conns].forEach(([c, pid]) => { const p = S.players.find(x => x.id === pid); if (p && now - p.seen > 20000) { try { c.close(); } catch {} dropConn(c); } });
+  [...conns.keys()].forEach(pid => { const p = S.players.find(x => x.id === pid); if (p && now - p.seen > 25000) dropConn(pid); });
 }, 4000);
 
 /* ---------- conexión: jugador ---------- */
+let joinStart = 0, warned = false;
 function joinRoom(code, name, sober){
   if (!needPeer()) return;
-  role = "guest"; joinCode = code; joined = false;
+  role = "guest"; joinCode = code; joined = false; rev = 0; warned = false; joinStart = lastMsg = Date.now();
   mem.set("me", { name, sober, code });
   screen = "wait"; render("Entrando a la sala " + code + "…");
-  connect(); keepAwake();
+  openNet(code, "j/" + myId, guestMsg, hello); keepAwake();
 }
-function connect(){
-  clearTimeout(retryT); lastMsg = Date.now();
-  peer?.destroy(); link = null;
-  const p = peer = new Peer();
-  p.on("open", () => {
-    const c = p.connect(PREFIX + joinCode, { reliable: true });
-    c.on("open", () => { link = c; lastMsg = Date.now(); const me = mem.get("me") || {}; c.send({ t: "join", id: myId, name: me.name, sober: me.sober }); });
-    c.on("data", m => {
-      lastMsg = Date.now();
-      if (m?.t === "v") {
-        if (joined && !m.v.me) return leave("Te sacaron de la sala.");
-        joined = true; setView(m.v);
-      } else if (m?.t === "no") leave(m.m);
-    });
-    c.on("close", () => { if (p === peer && role === "guest") again(); });
-  });
-  p.on("error", e => {
-    if (p !== peer || role !== "guest") return;
-    if (e.type === "peer-unavailable" && !joined) return leave("No existe la sala " + joinCode + ". Revisa el código.");
-    again();
-  });
+function hello(){ const me = mem.get("me") || {}; post("anfitrion", joined ? { t: "ping", r: 0 } : { t: "join", name: me.name, sober: me.sober }); }
+function guestMsg(m){
+  if (role !== "guest") return;
+  if (warned) { warned = false; toast("Conexión recuperada."); }
+  lastMsg = Date.now();
+  if (m.t === "v") {
+    if (!(m.r >= rev)) return; // llegó tarde
+    const v = tidy(m.v); if (!v) return;
+    if (joined && !v.me) return leave("Te sacaron de la sala.");
+    if (!v.me) return;
+    rev = m.r; joined = true; setView(v);
+  } else if (m.t === "who") { joined = false; hello(); }
+  else if (m.t === "no") leave(String(m.m));
 }
-function again(){ link = null; toast("Se cortó la conexión. Reconectando…"); clearTimeout(retryT); retryT = setTimeout(connect, 2000); }
-function leave(m){ role = null; clearTimeout(retryT); peer?.destroy(); peer = link = null; V = null; joined = false; screen = "join"; render(); if (m) toast(m); }
+// deja solo los tipos esperados: lo que llega de la red se dibuja en la página
+function tidy(v){
+  if (!v || !["lobby", "q", "res", "end"].includes(v.phase) || !Array.isArray(v.players)) return null;
+  const n = x => Number(x) || 0, s = x => String(x ?? ""), f = x => ["ok", "elige", "shot", "agua", "pen"].includes(x) ? x : null;
+  const pl = p => ({ name: s(p.name), sober: !!p.sober, score: n(p.score), shots: n(p.shots), pens: n(p.pens), on: !!p.on, answered: !!p.answered, fate: f(p.fate), pen: s(p.pen) });
+  return { mode: "online", code: s(v.code), phase: v.phase, round: n(v.round), total: n(v.total), left: n(v.left), secs: n(v.secs) || 20, max: n(v.max), turn: 0,
+    q: v.q ? { cat: s(v.q.cat), text: s(v.q.text), opts: [0, 1, 2, 3].map(i => s(v.q.opts?.[i])), ok: v.q.ok === null ? null : n(v.q.ok) } : null,
+    me: v.me ? { ...pl(v.me), ans: v.me.ans === null ? null : n(v.me.ans), swapped: !!v.me.swapped, water: !!v.me.water } : null,
+    players: v.players.slice(0, 40).map(pl) };
+}
+function leave(m){ if (role === "guest" && joined) post("anfitrion", { t: "bye" }); const p = peer; peer = null; setTimeout(() => p?.clients.forEach(c => { try { c.end(true); } catch {} }), 400);
+  role = null; V = null; joined = false; screen = "join"; render(); if (m) toast(m); }
 setInterval(() => {
   if (role !== "guest") return;
-  if (link) send(link, { t: "ping" });
-  if (Date.now() - lastMsg > 13000) connect();
-}, 4000);
+  if (joined) {
+    post("anfitrion", { t: "ping", r: rev });
+    if (Date.now() - lastMsg > 12000 && !warned) { warned = true; toast("Se cortó la conexión. Reconectando…"); }
+  } else if (Date.now() - joinStart > 20000 && !V) {
+    leave(peer?.up() ? "No encontramos la sala " + joinCode + ". Revisa el código y que la sala siga abierta en el otro celular." : "No hay conexión. Revisa tu internet.");
+  } else hello();
+}, 3000);
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) return;
-  if (role) keepAwake();
-  if (role === "guest") link ? send(link, { t: "ping" }) : connect();
+  if (document.hidden || !role) return;
+  keepAwake();
+  peer?.clients?.forEach(c => { if (!c.connected) try { c.reconnect(); } catch {} });
+  if (role === "guest") { lastMsg = Date.now(); hello(); }
+  if (role === "host" && S) S.players.forEach(p => p.seen = Date.now()); // dar tiempo a que respondan
 });
 let lock;
 async function keepAwake(){ try { lock = await navigator.wakeLock?.request("screen"); } catch {} }
@@ -339,18 +364,18 @@ const act = {
     if (S.players.some(p => p.name.toLowerCase() === name.toLowerCase())) return toast("Ese nombre ya está.");
     S.players.push(newPlayer(newId(), name, $("#sober").checked)); saveLocal(); sync(); $("#name").focus(); },
   kick(i){ const p = S.players[i]; if (!p) return; S.players.splice(i, 1);
-    [...conns].forEach(([c, pid]) => { if (pid === p.id) { send(c, { t: "v", v: publicView(pid) }); conns.delete(c); } });
+    if (conns.delete(p.id)) send(p.id, { t: "v", r: Math.max(rev + 1, Date.now()), v: publicView(p.id) });
     if (S.mode === "local") saveLocal(); sync(); },
   cat(i){ const c = CATS[i], a = S.cfg.cats; S.cfg.cats = a.includes(c) ? a.filter(x => x !== c) : [...a, c]; if (S.cfg.cats.length === CATS.length) S.cfg.cats = []; mem.set("cfg", S.cfg); sync(); },
   allcats(){ S.cfg.cats = []; mem.set("cfg", S.cfg); sync(); },
   start(){ startGame(); },
   ready(){ openQ(); sync(); },
-  ans(i){ if (role === "guest") { if (V.me && V.me.ans === null) { V.me.ans = +i; render(); if (link) send(link, { t: "ans", i: +i }); } } else answer(V.me?.id, +i); },
-  fate(c){ if (role === "guest") link ? send(link, { t: "fate", c }) : toast("Reconectando, intenta de nuevo."); else choose(V.me?.id, c); },
+  ans(i){ if (role === "guest") { if (V.me && V.me.ans === null) { V.me.ans = +i; render(); post("anfitrion", { t: "ans", i: +i }); } } else answer(V.me?.id, +i); },
+  fate(c){ if (role === "guest") post("anfitrion", { t: "fate", c }); else choose(V.me?.id, c); },
   next(){ nextRound(); },
   finish(){ if (!confirm("¿Terminar la partida y ver los resultados?")) return; S.phase = "end"; sync(); },
   lobby(){ S.phase = "lobby"; S.players.forEach(p => { p.fate = null; p.ans = null; }); sync(); },
-  close(){ if (S?.phase !== "lobby" || confirm("¿Cerrar la sala?")) { mem.del("host"); role = null; peer?.destroy(); peer = null; S = V = null; conns.clear(); screen = "home"; render(); } },
+  close(){ if (S?.phase !== "lobby" || confirm("¿Cerrar la sala?")) { mem.del("host"); role = null; closeNet(); S = V = null; conns.clear(); screen = "home"; render(); } },
   leave(){ if (confirm("¿Salir de la sala?")) leave(); },
   async share(){ const url = roomURL(); try { if (navigator.share) await navigator.share({ title: "Sabes o Tomas", text: "Entra a la sala " + S.code, url }); else { await navigator.clipboard.writeText(url); toast("Enlace copiado."); } } catch (e) { if (e.name !== "AbortError") toast(url); } }
 };

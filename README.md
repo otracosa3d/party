@@ -22,4 +22,4 @@ Todo está en `preguntas.js`. En cada pregunta, la respuesta correcta va primero
 
 ## Si alguien no logra conectarse
 
-La sala necesita internet y conecta los celulares entre sí con [PeerJS](https://peerjs.com). Algunas redes wifi lo bloquean: prueben con datos móviles o usen el modo de un solo celular.
+La sala necesita internet en todos los celulares, pero no hace falta que estén en la misma red. Los mensajes pasan por servidores MQTT públicos y gratuitos (EMQX, HiveMQ y Eclipse): solo viajan los nombres y las jugadas, así que no pongan datos privados como nombre. Si el internet falla, usen el modo de un solo celular.
